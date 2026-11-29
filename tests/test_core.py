@@ -188,7 +188,9 @@ class ImageAndCommandTests(unittest.TestCase):
         self.assertNotIn("-shell", command)
 
     def test_installer_boots_iso_once_then_disk(self):
-        self.assertIn("order=c,once=d,menu=on", self.command())
+        command = self.command()
+        self.assertIn("order=c,once=d,menu=on", command)
+        self.assertEqual(command[command.index("-cpu") + 1], "max")
 
     def test_verification_has_no_iso(self):
         command = self.command(iso=None, boot_iso=False)

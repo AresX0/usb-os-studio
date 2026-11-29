@@ -383,6 +383,7 @@ def build_command(
     command = [
         str(qemu), "-name", "USB OS Studio - physical USB installation",
         "-machine", "virt" if architecture == "arm64" else "q35", "-accel", acceleration,
+        "-cpu", "host" if acceleration == "kvm" else "max",
         "-m", str(memory_mib), "-smp", "2",
         "-drive", f"if=pflash,format=raw,readonly=on,file={qemu_quote(str(code))}",
         "-drive", f"if=pflash,format=raw,file={qemu_quote(str(private_vars))}",
@@ -393,7 +394,6 @@ def build_command(
         command += ["-L", str(data)]
     if architecture == "arm64":
         command += [
-            "-cpu", "host" if acceleration == "kvm" else "max",
             "-device", "qemu-xhci,id=usb",
             "-device", "usb-storage,drive=usbtarget,bus=usb.0,bootindex=2",
             "-device", "ramfb", "-device", "usb-kbd,bus=usb.0",

@@ -122,6 +122,10 @@ for board images.
 7. Safely eject and boot on the actual device. Bring a Windows disk online only
    after QEMU/writing has finished if needed for removal.
 
+The VM requests QEMU's `max` CPU with TCG, including x64 POPCNT/SSE4.2 needed by
+current Windows media. Native KVM uses the host CPU. Hardware acceleration still
+depends on the host's actual CPU features.
+
 TCG works across host/guest architectures but can be slow. x64 WHPX needs Windows
 Hypervisor Platform and firmware virtualization enabled. ARM WHPX is not enabled
 by this app. Native Linux KVM needs matching host/guest architectures and
