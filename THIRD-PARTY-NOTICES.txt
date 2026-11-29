@@ -1,0 +1,65 @@
+USB OS Studio embeds third-party free/open-source software.
+Do not remove upstream notices when redistributing the application.
+
+QEMU
+  Windows binaries: https://qemu.weilnetz.de/w64/
+  Binary download: qemu-w64-setup-20260811.exe
+  Version: 11.1.0 (v11.1.0-12130-ge470268ff4)
+  Matching source: https://repo.or.cz/qemu/ar7.git
+  Revision: e470268ff446ec56728215a987ed166d5ed8fb64
+  License: GPL-2.0; some components use other licenses.
+  Embedded engine/COPYING, COPYING.LIB and share documentation retain notices.
+  The matching vendor source tree and build scripts are included in sources/.
+  The vendor builds against MSYS2 dependencies. Dependency sources and build
+  recipes are available at https://packages.msys2.org/ and
+  https://github.com/msys2/MINGW-packages . The vendor's make-installers-all
+  describes its build configuration. Preserve dependency license requirements
+  if publishing a modified/repackaged distribution.
+
+EDK2 firmware
+  License notices are in engine/share/edk2-licenses.txt.
+  Firmware is the vendor's supplied QEMU firmware, not Surface or Pi firmware.
+  Source references are in QEMU's roms/edk2 submodule and firmware build scripts.
+
+Qt for Python / PySide6 / Shiboken
+  https://www.qt.io/qt-for-python
+  LGPLv3/GPLv3/commercial licensing applies to upstream components.
+  This application uses Qt Core, Gui and Widgets through dynamically loaded
+  libraries. Upstream license files are retained under licenses/.
+  Corresponding source: https://download.qt.io/official_releases/QtForPython/
+  and https://code.qt.io/cgit/pyside/pyside-setup.git/
+  Qt sources: https://download.qt.io/official_releases/qt/
+  No restriction on modifying or debugging the application is imposed here.
+  Use the provided application source to rebuild with replacement libraries.
+
+Python
+  https://www.python.org/downloads/source/
+  Python Software Foundation license. Windows retains Python-LICENSE.txt;
+  Debian/Ubuntu builds retain the distribution's Python copyright/license files.
+
+Linux native dependencies
+  Ubuntu release builds retain distribution copyright/license files and an
+  exact binary/source package version index under licenses/distribution/.
+  The index describes the build environment, not a claim that every listed
+  package is embedded. Matching package sources can be obtained from Ubuntu:
+  https://launchpad.net/ubuntu/+source/
+  On the recorded Ubuntu release, enable deb-src repositories and use
+  apt-get source SOURCE_PACKAGE=SOURCE_VERSION from the recorded index.
+  Other native bundle builders must preserve their dependency notices and
+  supply matching source access required by each component's license.
+
+Runtime versions
+  licenses/runtime-versions.json records Python and the packaged Python
+  components' versions. Use those versions with the source links above.
+
+pycdlib
+  https://github.com/clalancette/pycdlib
+  LGPL-2.1; upstream license files are retained under licenses/.
+
+PyInstaller
+  https://pyinstaller.org/
+  GPL-2.0 with bootloader exception; upstream notices are retained under licenses/.
+
+The application does not include Windows/Linux installation media, Microsoft
+Surface proprietary drivers or Raspberry Pi OS images. Users obtain those from
+official vendors under their respective terms.

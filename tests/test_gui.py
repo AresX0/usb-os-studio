@@ -1,0 +1,191 @@
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from PySide6.QtCore import QEventLoop, QTimer
+from PySide6.QtWidgets import QApplication, QMessageBox
+
+from usb_os_studio.core import Disk
+from usb_os_studio.gui import MainWindow
+
+
+USB = Disk(
+    r"\\.\PhysicalDrive99" if sys.platform == "win32" else "/dev/sdz",
+    "Test SSD", 128 * 1024**3, "test-identity", True, False, False, True,
+)
+
+
+class GuiTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        self.refresh_patch = patch.object(MainWindow, "refresh_drives")
+        self.refresh_patch.start()
+        self.dialog_patch = patch.object(QMessageBox, "critical")
+        self.dialog = self.dialog_patch.start()
+        self.warning_patch = patch.object(QMessageBox, "warning", return_value=QMessageBox.StandardButton.No)
+        self.warning = self.warning_patch.start()
+        self.window = MainWindow()
+        self.app.processEvents()
+        self.window.populate_drives([USB])
+
+    def tearDown(self):
+        if self.window.process:
+            self.window.process.kill()
+            self.window.process.waitForFinished(5000)
+        self.window.set_busy(False)
+        self.window.close()
+        self.window.deleteLater()
+        self.app.processEvents()
+        self.refresh_patch.stop()
+        self.dialog_patch.stop()
+        self.warning_patch.stop()
+
+    def configure(self):
+        self.window.qemu.setText("qemu")
+        self.window.code.setText("code.fd")
+        self.window.variables.setText("vars.fd")
+        self.window.iso.setText("installer.iso")
+        self.window.os_choice.setCurrentText("Ubuntu LTS")
+        self.window.ack.setChecked(True)
+
+    def test_internal_and_system_disks_are_hidden(self):
+        self.window.populate_drives([
+            USB,
+            Disk("internal", "Internal", USB.size, "i", False, False, False),
+            Disk("system", "System USB", USB.size, "s", True, True, True),
+        ])
+        self.assertEqual(self.window.drives.count(), 1)
+        self.assertEqual(self.window.drives.currentData(), USB)
+
+    def test_arm_target_updates_architecture_and_resets_consent(self):
+        self.configure()
+        self.window.target.setCurrentText("Surface Pro 11 (Snapdragon)")
+        self.assertEqual(self.window.architecture.currentText(), "arm64")
+        self.assertFalse(self.window.ack.isChecked())
+
+    def test_pi_routes_to_image_writer_without_qemu(self):
+        self.window.target.setCurrentText("Raspberry Pi 5")
+        self.window.os_choice.setCurrentText("Ubuntu LTS")
+        self.window.ack.setChecked(True)
+        self.window.qemu.clear()
+        with patch("usb_os_studio.gui.is_elevated", return_value=True), \
+                patch.object(self.window, "start_image") as writer:
+            self.window.start_vm(True)
+            writer.assert_called_once_with(USB)
+
+    def test_unsupported_surface_linux_is_blocked_before_confirmation(self):
+        self.window.target.setCurrentText("Surface Pro 11 (Snapdragon)")
+        self.window.os_choice.setCurrentText("Debian")
+        self.window.ack.setChecked(True)
+        with patch("usb_os_studio.gui.is_elevated", return_value=True), \
+                patch("usb_os_studio.gui.QInputDialog.getText") as confirmation:
+            self.window.start_vm(True)
+            confirmation.assert_not_called()
+        self.assertIn("Snapdragon-specific", self.window.log.toPlainText())
+
+    def test_launch_requires_elevation(self):
+        self.configure()
+        with patch("usb_os_studio.gui.is_elevated", return_value=False), patch.object(self.window, "run_worker") as run:
+            self.window.start_vm(True)
+            run.assert_not_called()
+        self.assertIn("Administrator", self.window.log.toPlainText())
+
+    def test_launch_requires_acknowledgment(self):
+        with patch("usb_os_studio.gui.is_elevated", return_value=True), patch.object(self.window, "run_worker") as run:
+            self.window.start_vm(True)
+            run.assert_not_called()
+        self.assertIn("acknowledge", self.window.log.toPlainText())
+
+    def test_wrong_confirmation_never_runs_preflight(self):
+        self.configure()
+        with patch("usb_os_studio.gui.is_elevated", return_value=True), \
+                patch("usb_os_studio.gui.QInputDialog.getText", return_value=("ERASE wrong-disk", True)), \
+                patch.object(self.window, "run_worker") as run:
+            self.window.start_vm(True)
+            run.assert_not_called()
+        self.assertIn("did not match", self.window.log.toPlainText())
+
+    def test_cancel_confirmation_never_runs_preflight(self):
+        self.configure()
+        with patch("usb_os_studio.gui.is_elevated", return_value=True), \
+                patch("usb_os_studio.gui.QInputDialog.getText", return_value=("", False)), \
+                patch.object(self.window, "run_worker") as run:
+            self.window.start_vm(True)
+            run.assert_not_called()
+
+    def test_verification_uses_new_variables_and_no_iso(self):
+        self.configure()
+        with tempfile.TemporaryDirectory() as directory:
+            template = Path(directory) / "template.fd"
+            template.write_bytes(b"template-unchanged")
+            prepared = []
+
+            def capture(function, callback):
+                prepared.append(function())
+
+            with patch("usb_os_studio.gui.is_elevated", return_value=True), \
+                    patch("usb_os_studio.gui.QInputDialog.getText", return_value=(f"BOOT {USB.path}", True)), \
+                    patch("usb_os_studio.gui.validate_engine", return_value=(Path("qemu"), Path("code.fd"), template)), \
+                    patch("usb_os_studio.gui.discover_disks", return_value=[USB]), \
+                    patch("usb_os_studio.gui.QStandardPaths.writableLocation", return_value=directory), \
+                    patch("usb_os_studio.gui.validate_iso") as iso_validator, \
+                    patch.object(self.window, "run_worker", side_effect=capture):
+                self.window.start_vm(False)
+                self.window.start_vm(False)
+                iso_validator.assert_not_called()
+            self.assertNotEqual(prepared[0][1], prepared[1][1])
+            for command, private_vars, install in prepared:
+                self.assertFalse(install)
+                self.assertFalse(any("installiso" in part for part in command))
+                self.assertEqual(private_vars.read_bytes(), b"template-unchanged")
+            self.assertEqual(template.read_bytes(), b"template-unchanged")
+
+    def wait_for_process(self):
+        if self.window.process is None:
+            return
+        loop = QEventLoop()
+        timer = QTimer()
+        timer.setSingleShot(True)
+        timer.timeout.connect(loop.quit)
+        self.window.process.finished.connect(loop.quit)
+        self.window.process.errorOccurred.connect(loop.quit)
+        timer.start(10000)
+        loop.exec()
+        self.app.processEvents()
+
+    def test_real_child_process_normal_exit_is_not_installation_success(self):
+        self.window.set_busy(True)
+        self.window.launch_vm(([sys.executable, "-c", "print('harmless guest process')"], Path("vars.fd"), True))
+        self.wait_for_process()
+        self.assertIsNone(self.window.process)
+        self.assertFalse(self.window.busy)
+        self.assertIn("NOT verified", self.window.status.text())
+        self.assertIn("harmless guest process", self.window.log.toPlainText())
+
+    def test_real_child_process_failure_is_visible(self):
+        self.window.set_busy(True)
+        self.window.launch_vm(([sys.executable, "-c", "import sys; sys.exit(3)"], Path("vars.fd"), True))
+        self.wait_for_process()
+        self.assertIsNone(self.window.process)
+        self.assertIn("incomplete", self.window.status.text())
+        self.warning.assert_called()
+
+    def test_failed_child_launch_is_visible_and_unlocks_gui(self):
+        self.window.set_busy(True)
+        self.window.launch_vm((["nonexistent-usb-os-studio-engine"], Path("vars.fd"), True))
+        self.wait_for_process()
+        self.assertIsNone(self.window.process)
+        self.assertFalse(self.window.busy)
+        self.dialog.assert_called()
+
+
+if __name__ == "__main__":
+    unittest.main()
