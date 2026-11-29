@@ -22,19 +22,29 @@ from .core import (
     discover_disks, firmware_candidates, is_elevated, validate_engine, validate_iso,
     validate_target, download_url, host_architecture, resource_root, validate_profile,
 )
-from .images import validate_iso_architecture, write_board_image
+from .images import validate_iso_architecture, write_board_image, write_installer_iso
 from .diagnostics import engine_environment
+from .windows_media import write_windows_installer
 
 
 GUIDE = """
 <h3>Read before installing</h3>
-<p><b>ISO mode installs an OS through its interactive installer. Pi mode writes a complete board disk image.</b>
-The VM exposes ONE physical USB disk. The installer can
-erase it. All partitions on that disk are at risk, including external hard drives.</p>
+<p>First choose what you want to make:
+<b>Installer USB</b> boots another computer into an installer;
+<b>Portable OS</b> installs the operating system onto the USB itself;
+<b>Raspberry Pi image</b> writes a board-specific operating system image.</p>
+<p>Installer USB supports compatible hybrid Linux ISOs and Windows UEFI installation
+ISOs. Portable Windows deployment is experimental and
+ordinary Windows 11 Setup is unsupported in the VM.</p>
+<p>Portable OS mode installs through an interactive installer in a VM. The VM exposes
+ONE physical USB disk. Every workflow can erase the selected disk, including all
+partitions on an external hard drive.</p>
 <p>Select <b>x64/amd64</b> or <b>ARM64/aarch64</b> and the exact target.
 The ISO's removable EFI loader is checked against the selected architecture.
 An external USB SSD is strongly recommended; ordinary flash drives are slow and
-may wear out. Prefer 128 GB or larger for Windows and 32 GB or larger for Linux.</p>
+may wear out. For a portable installed OS, prefer 128 GB or larger for Windows
+and 32 GB or larger for Linux. For Windows installer media, use at least 16 GB;
+the exact size depends on the ISO.</p>
 <p><b>Raspberry Pi 4/5:</b> select the Pi model and use its board-specific Linux
 <b>.img or .img.xz</b>, not an ISO. The app stages the expanded image on the host,
 checks disk safety, writes it and verifies every written byte with SHA256.
@@ -130,7 +140,7 @@ class MainWindow(QMainWindow):
 
         root = QWidget()
         layout = QVBoxLayout(root)
-        title = QLabel("USB OS Studio - portable Windows / Linux installation")
+        title = QLabel("USB OS Studio - create bootable USB drives")
         title.setStyleSheet("font-size: 20px; font-weight: bold;")
         layout.addWidget(title)
         warning = QLabel(
@@ -146,8 +156,15 @@ class MainWindow(QMainWindow):
         )
         layout.addWidget(self.privilege)
 
-        self.settings = QGroupBox("Image, target and virtualization engine")
+        self.settings = QGroupBox("Choose a workflow, image and USB drive")
         form = QFormLayout(self.settings)
+        self.form = form
+        self.workflow = QComboBox()
+        self.workflow.addItem("Select what you want to create...", "none")
+        self.workflow.addItem("Portable OS: run the installed OS from this USB", "portable")
+        self.workflow.addItem("Installer USB: install an OS on another computer", "installer")
+        self.workflow.addItem("Raspberry Pi: write a Pi operating system image", "pi")
+        form.addRow("What do you want to create?", self.workflow)
         self.os_choice = QComboBox()
         self.os_choice.addItems(DOWNLOADS)
         download = QPushButton("Official image download page")
@@ -181,9 +198,11 @@ class MainWindow(QMainWindow):
         self.disk_detail.setWordWrap(True)
         form.addRow("Disk status", self.disk_detail)
         self.drives.currentIndexChanged.connect(self.show_disk)
+        first_engine_row = form.rowCount()
         self.qemu = self.file_row(form, "QEMU executable (bundled)", "All files (*)")
         self.code = self.file_row(form, "UEFI CODE (read-only)", "Firmware (*.fd *.bin);;All files (*)")
         self.variables = self.file_row(form, "UEFI VARS template", "Firmware (*.fd *.bin);;All files (*)")
+        self.engine_rows = list(range(first_engine_row, form.rowCount()))
         self.qemu.setText(default_qemu())
         code, variables = firmware_candidates(self.qemu.text())
         self.code.setText(code)
@@ -197,6 +216,7 @@ class MainWindow(QMainWindow):
         self.memory.setSingleStep(1024)
         self.memory.setValue(4096)
         self.memory.setSuffix(" MiB")
+        self.engine_rows.append(form.rowCount())
         form.addRow("Guest memory (leave RAM for host)", self.memory)
         self.accel = QComboBox()
         self.accel.addItem("Software emulation (slow; no hypervisor required)", "tcg")
@@ -204,6 +224,7 @@ class MainWindow(QMainWindow):
             self.accel.addItem("Windows Hypervisor Platform (must be enabled)", "whpx")
         else:
             self.accel.addItem("Linux KVM (matching host/guest architecture and /dev/kvm required)", "kvm")
+        self.engine_rows.append(form.rowCount())
         form.addRow("Acceleration", self.accel)
         layout.addWidget(self.settings)
 
@@ -245,6 +266,7 @@ class MainWindow(QMainWindow):
         self.target.currentTextChanged.connect(self.target_changed)
         self.architecture.currentTextChanged.connect(self.architecture_changed)
         self.os_choice.currentTextChanged.connect(self.update_compatibility)
+        self.workflow.currentIndexChanged.connect(self.workflow_changed)
         self.update_compatibility()
         QTimer.singleShot(0, self.refresh_drives)
 
@@ -274,7 +296,20 @@ class MainWindow(QMainWindow):
             self.variables.setText(variables)
 
     def target_changed(self):
+        pi = self.target.currentText().startswith("Raspberry Pi ")
+        if pi and self.workflow.currentData() != "pi":
+            self.workflow.setCurrentIndex(self.workflow.findData("pi"))
+        elif not pi and self.workflow.currentData() == "pi":
+            self.workflow.setCurrentIndex(self.workflow.findData("portable"))
         self.architecture.setCurrentText(TARGETS[self.target.currentText()])
+        self.update_compatibility()
+
+    def workflow_changed(self):
+        pi = self.target.currentText().startswith("Raspberry Pi ")
+        if self.workflow.currentData() == "pi" and not pi:
+            self.target.setCurrentText("Raspberry Pi 5")
+        elif self.workflow.currentData() != "pi" and pi:
+            self.target.setCurrentText("Generic ARM64 UEFI device")
         self.update_compatibility()
 
     def architecture_changed(self):
@@ -295,19 +330,42 @@ class MainWindow(QMainWindow):
     def update_compatibility(self):
         target = self.target.currentText()
         pi = target.startswith("Raspberry Pi ")
-        self.install.setText("Write and verify Pi image to USB" if pi else "Launch ISO installer on USB")
-        self.test.setVisible(not pi)
+        workflow = self.workflow.currentData()
+        self.install.setText({
+            "none": "Choose a workflow first",
+            "pi": "Write and verify Pi image to USB",
+            "installer": "Create installer USB",
+            "portable": "Install portable OS onto USB",
+        }[workflow])
+        self.install.setEnabled(workflow != "none" and not self.busy)
+        self.test.setVisible(workflow == "portable")
+        self.stop.setVisible(workflow == "portable")
+        for row in self.engine_rows:
+            self.form.setRowVisible(row, workflow == "portable")
         self.ack.setChecked(False)
-        if pi:
+        if workflow == "none":
+            text = "Choose whether to create installer media, a portable OS, or a Raspberry Pi image."
+        elif pi:
             text = (
                 f"{target}: use a 64-bit Linux .img/.img.xz specifically supporting this model. "
                 "Pi EEPROM USB boot must be enabled. Generic ISO and Windows-on-Pi are unsupported."
+            )
+        elif workflow == "installer":
+            text = (
+                "Installer USB boots another computer's installer; it is not an installed portable OS. "
+                "Choose the ISO matching the target architecture. "
+                "Linux requires a hybrid ISO; Windows uses UEFI/FAT32."
             )
         elif target.startswith("Surface"):
             text = (
                 "Surface Pro 11 Snapdragon: Windows ARM64 only in this workflow. "
                 "Use model-specific drivers. Portable USB Windows is not certified; "
                 "generic Linux ARM64 Surface installation is blocked."
+            )
+        elif self.os_choice.currentText() == "Windows":
+            text = (
+                "Portable Windows is experimental. Ordinary Windows 11 Setup is unsupported "
+                "in the VM; advanced manual deployment and real hardware testing are required."
             )
         else:
             text = "Generic UEFI target: firmware, kernel, drivers and signed boot chain must match the actual device."
@@ -338,7 +396,7 @@ class MainWindow(QMainWindow):
         self.busy = busy
         self.settings.setEnabled(not busy)
         self.ack.setEnabled(not busy)
-        self.install.setEnabled(not busy)
+        self.install.setEnabled(not busy and self.workflow.currentData() != "none")
         self.test.setEnabled(not busy)
 
     def fail(self, message: str):
@@ -403,6 +461,9 @@ class MainWindow(QMainWindow):
         if not disk or not self.ack.isChecked():
             self.fail("Select a USB disk and acknowledge the installation guide first.")
             return
+        if self.workflow.currentData() == "none":
+            self.fail("Choose what you want to create first.")
+            return
         architecture = self.architecture.currentText()
         target = self.target.currentText()
         image_mode = target.startswith("Raspberry Pi ")
@@ -416,6 +477,12 @@ class MainWindow(QMainWindow):
                 self.fail("Pi images must be tested on the actual Pi; QEMU virt is not a Pi 4/5 emulator.")
                 return
             self.start_image(disk)
+            return
+        if self.workflow.currentData() == "installer":
+            if not install:
+                self.fail("Installer media must be tested on the intended physical computer.")
+            else:
+                self.start_installer(disk)
             return
         if not all(f.text().strip() for f in (self.qemu, self.code, self.variables)):
             self.fail("Select QEMU and both UEFI firmware files first.")
@@ -502,6 +569,41 @@ class MainWindow(QMainWindow):
             return write_board_image(source, disk, self.worker.signals.progress.emit)
 
         self.run_worker(write, self.image_finished, with_progress=True)
+
+    def start_installer(self, disk: Disk):
+        source = Path(self.iso.text().strip())
+        if not self.iso.text().strip():
+            self.fail("Select an installer ISO first.")
+            return
+        phrase = f"ERASE {disk.path}"
+        typed, accepted = QInputDialog.getText(
+            self, "Confirm installer USB creation",
+            f"{disk.label}\nIdentity: {disk.identity}\n\n"
+            "ALL DATA ON THIS USB DISK WILL BE ERASED. This creates installer media, "
+            "not a portable installed operating system.\n\n"
+            f"Type exactly: {phrase}",
+        )
+        if not accepted:
+            return
+        if typed != phrase:
+            self.fail("Confirmation did not match. No image was written.")
+            return
+        architecture = self.architecture.currentText()
+        windows = self.os_choice.currentText() == "Windows"
+
+        def write():
+            writer = write_windows_installer if windows else write_installer_iso
+            return writer(source, disk, architecture, self.worker.signals.progress.emit)
+
+        self.run_worker(write, self.installer_finished, with_progress=True)
+
+    def installer_finished(self, digest: str):
+        self.set_busy(False)
+        self.status.setText(
+            "Installer image written and SHA256 read-back verified. "
+            "Safely eject and boot-test it on the target computer."
+        )
+        self.log.append(f"Written installer SHA256: {digest}. Hardware boot has not been verified.")
 
     def image_finished(self, digest: str):
         self.set_busy(False)

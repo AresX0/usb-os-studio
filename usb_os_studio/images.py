@@ -98,7 +98,44 @@ def prepared_image(source: Path, maximum: int, progress: Callable[[str], None]) 
 
 
 @contextmanager
-def open_physical_disk(disk: Disk, image_size: int) -> Iterator[BinaryIO]:
+def prepared_installer_iso(
+    source: Path, maximum: int, architecture: str, progress: Callable[[str], None],
+) -> Iterator[tuple[Path, int, str]]:
+    if architecture not in ("x64", "arm64"):
+        raise SafetyError("Choose x64 or ARM64 for the installer ISO.")
+    source = source.resolve(strict=True)
+    if not source.is_file() or source.suffix.lower() != ".iso":
+        raise SafetyError("Choose a Linux installer ISO.")
+    with tempfile.TemporaryDirectory(prefix="usb-os-installer-") as directory:
+        staged = Path(directory) / "installer.iso"
+        digest = hashlib.sha256()
+        size = 0
+        progress("Staging the ISO on the host; USB has not been opened...")
+        with source.open("rb") as image, staged.open("wb") as output:
+            while chunk := image.read(BLOCK):
+                size += len(chunk)
+                if size > maximum:
+                    raise SafetyError("The ISO is larger than the selected USB disk.")
+                digest.update(chunk)
+                output.write(chunk)
+        if size < 1024 * 1024 or size % 512:
+            raise SafetyError("The ISO must be at least 1 MiB and sector-aligned.")
+        with staged.open("rb") as image:
+            mbr = image.read(512)
+        if mbr[510:512] != b"\x55\xaa" or not any(
+            mbr[offset + 4] and struct.unpack_from("<I", mbr, offset + 12)[0]
+            for offset in range(446, 510, 16)
+        ):
+            raise SafetyError(
+                "This ISO has no recognizable hybrid USB partition table. "
+                "It cannot be written directly as a USB installer."
+            )
+        validate_iso_architecture(staged, architecture)
+        yield staged, size, digest.hexdigest()
+
+
+@contextmanager
+def open_physical_disk(disk: Disk, image_size: int, required_sector: int | None = None) -> Iterator[BinaryIO]:
     if sys.platform == "win32":
         import msvcrt
         from ctypes import wintypes
@@ -133,6 +170,8 @@ def open_physical_disk(disk: Disk, image_size: int) -> Iterator[BinaryIO]:
             sector = struct.unpack_from("<I", geometry.raw, 20)[0]
             if not sector or image_size % sector:
                 raise SafetyError("The image size does not align to this disk's logical sector size.")
+            if required_sector is not None and sector != required_sector:
+                raise SafetyError(f"This image requires a {required_sector}-byte logical-sector USB disk.")
             fd = msvcrt.open_osfhandle(handle, os.O_RDWR | os.O_BINARY)
         except (OSError, SafetyError):
             kernel.CloseHandle(handle)
@@ -150,6 +189,8 @@ def open_physical_disk(disk: Disk, image_size: int) -> Iterator[BinaryIO]:
             sector = struct.unpack("I", fcntl.ioctl(fd, 0x1268, b"\0" * 4))[0]
             if not sector or image_size % sector:
                 raise SafetyError("The image size does not align to this disk's logical sector size.")
+            if required_sector is not None and sector != required_sector:
+                raise SafetyError(f"This image requires a {required_sector}-byte logical-sector USB disk.")
         except (OSError, SafetyError):
             os.close(fd)
             raise
@@ -190,6 +231,26 @@ def copy_and_verify(
         raise SafetyError("USB SHA256 read-back mismatch. Do not use this drive.")
 
 
+def copy_physical_image(
+    source: BinaryIO, target: BinaryIO, size: int, capacity: int, expected_hash: str,
+    progress: Callable[[str], None],
+) -> None:
+    if size <= 0 or capacity < size:
+        raise SafetyError("The image does not fit the selected disk.")
+    # An old backup GPT at the physical end can conflict with the new image.
+    tail_size = min(128 * 1024, capacity - size)
+    if tail_size:
+        target.seek(capacity - tail_size)
+        if target.write(b"\0" * tail_size) != tail_size:
+            raise SafetyError("Could not clear the old partition-table backup.")
+    target.seek(0)
+    copy_and_verify(source, target, size, expected_hash, progress)
+    if tail_size:
+        target.seek(capacity - tail_size)
+        if target.read(tail_size) != b"\0" * tail_size:
+            raise SafetyError("Could not verify removal of the old partition-table backup.")
+
+
 def write_board_image(source: Path, selected: Disk, progress: Callable[[str], None]) -> str:
     if not is_elevated():
         raise SafetyError("Administrator/root access is required.")
@@ -198,7 +259,23 @@ def write_board_image(source: Path, selected: Disk, progress: Callable[[str], No
         fresh = validate_target(selected, discover_disks(), sys.platform, size)
         with staged.open("rb") as image, open_physical_disk(fresh, size) as target:
             try:
-                copy_and_verify(image, target, size, digest, progress)
+                copy_physical_image(image, target, size, fresh.size, digest, progress)
+            except (OSError, SafetyError) as exc:
+                raise SafetyError(f"USB write/verification failed; the disk may be partially overwritten: {exc}") from exc
+    return digest
+
+
+def write_installer_iso(
+    source: Path, selected: Disk, architecture: str, progress: Callable[[str], None],
+) -> str:
+    if not is_elevated():
+        raise SafetyError("Administrator/root access is required.")
+    validate_target(selected, discover_disks(), sys.platform, 1024 * 1024)
+    with prepared_installer_iso(source, selected.size, architecture, progress) as (staged, size, digest):
+        fresh = validate_target(selected, discover_disks(), sys.platform, size)
+        with staged.open("rb") as image, open_physical_disk(fresh, size) as target:
+            try:
+                copy_physical_image(image, target, size, fresh.size, digest, progress)
             except (OSError, SafetyError) as exc:
                 raise SafetyError(f"USB write/verification failed; the disk may be partially overwritten: {exc}") from exc
     return digest

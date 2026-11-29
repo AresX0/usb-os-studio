@@ -56,6 +56,18 @@ pycdlib
   https://github.com/clalancette/pycdlib
   LGPL-2.1; upstream license files are retained under licenses/.
 
+pyfatfs and PyFilesystem2
+  https://github.com/nathanhi/pyfatfs
+  https://github.com/PyFilesystem/pyfilesystem2
+  MIT licenses; upstream license files are retained under licenses/.
+
+wimlib
+  Linux bundles include the distribution's wimlib-imagex and its dependencies.
+  https://wimlib.net/ ; GPL-3.0-or-later / LGPL-3.0-or-later as applicable.
+  The distribution's copyright files and source package versions are retained
+  under licenses/distribution/ for obtaining corresponding source from Ubuntu.
+  Windows uses the operating system's DISM instead.
+
 PyInstaller
   https://pyinstaller.org/
   GPL-2.0 with bootloader exception; upstream notices are retained under licenses/.

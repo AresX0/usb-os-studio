@@ -1,7 +1,14 @@
 # USB OS Studio
 
-Create a fully installed portable OS through an interactive ISO installer, or
-write a Raspberry Pi Linux board image to a USB disk.
+Choose between a Linux installer USB for installing onto another computer, a
+fully installed portable OS through an interactive ISO installer, or a Raspberry
+Pi Linux board image.
+
+**Current limits:** Linux installer USB creation accepts compatible hybrid ISOs.
+Windows installer media uses UEFI/FAT32; oversized `install.wim` files are split,
+but other files over FAT32's 4 GiB limit cannot be used. Portable Windows
+deployment is experimental, ordinary Windows 11 Setup is unsupported in the VM,
+and physical USB installation and hardware boot have not been verified.
 
 **Downloads:** [latest release](https://github.com/AresX0/usb-os-studio/releases/latest).
 Choose `USBOSStudio.exe` for Windows, `USBOSStudio-Linux-x64` for x64 Linux,
@@ -13,7 +20,7 @@ build offers both x64 and ARM64 guest/image choices.
 Application code is [MIT licensed](./LICENSE). Bundled components retain their
 own licenses; review [third-party notices](./THIRD-PARTY-NOTICES.txt).
 
-![USB OS Studio GUI with ARM64 and Raspberry Pi target options](./docs/gui.png)
+![USB OS Studio showing the installer USB workflow](./docs/gui.png)
 
 ## Standalone delivery
 
@@ -36,6 +43,31 @@ executable on 64-bit Pi OS, and the Linux x64 executable on x64 Linux.
 
 **DESTRUCTIVE:** use an expendable external USB SSD. The selected drive's data
 may be lost. This is not an unattended installer or a guarantee of bootability.
+
+## Choose what to create
+
+1. **Installer USB:** boots another computer into the Windows or Linux installer; the OS
+   is then installed to a drive you choose on that computer. Choose a Linux
+   distribution and matching x64 or ARM64 installer ISO. Linux ISOs must be
+   hybrid disk images. Windows ISOs are copied into a UEFI FAT32 partition;
+   an oversized `install.wim` is split using Windows DISM or bundled Linux
+   wimlib. The app stages the result, checks architecture, writes it and
+   verifies all written bytes. Some valid ISOs cannot be inspected or used this
+   way and are refused. Windows media requires a USB with 512-byte logical
+   sectors and supports UEFI boot, not legacy BIOS. Keep enough free temporary
+   storage for the ISO, split files and complete staged image. Use at least a
+   16 GB USB for recent Windows media; exact requirements vary by ISO. A successful
+   read-back does not prove that the target hardware will boot it. Surface
+   ARM64 media may require manufacturer drivers.
+2. **Portable OS:** installs the OS onto the USB itself using a virtual machine.
+   Boot the completed drive on a compatible computer. Linux requires suitable
+   drivers and bootloader setup. Portable Windows is experimental; see
+   [Advanced Windows offline deployment](#advanced-windows-offline-deployment).
+3. **Raspberry Pi:** writes a Pi 4 or Pi 5 compatible 64-bit Linux `.img` or
+   `.img.xz` to the USB. It is not a generic ISO installer.
+
+Every choice erases or can erase the selected USB. A USB installer may also
+erase a disk later, when you run its installer on the target computer.
 
 ## Architecture and target support
 
@@ -110,15 +142,17 @@ for board images.
    model/capacity and take **only that USB disk offline**. Some removable flash
    drives cannot be taken offline; the app refuses them. Use a suitable external
    USB SSD or Linux instead.
-3. Select OS, image architecture, target hardware and ISO or Pi disk image.
+3. Select the desired creation workflow, OS, image architecture, target hardware
+   and ISO or Pi disk image.
 4. Read the guide, acknowledge the exact model/architecture and type the
    target-specific `ERASE` phrase.
-5. For ISO mode, complete installation in the QEMU window. Only the confirmed
+5. For portable OS mode, complete installation in the QEMU window. Only the confirmed
    USB is exposed as writable OS storage; no host internal disks are attached.
    Use GPT and an EFI System Partition. Install the bootloader to this disk.
-6. Shut down the guest normally. For generic UEFI installations use **Test
+6. Shut down the guest normally. For portable generic UEFI installations use **Test
    installed USB**: no ISO is attached and NVRAM is fresh. This ensures the test
    cannot rely on an installation VM's stored boot entry.
+   For installer or Pi image writing, wait for the full read-back verification.
 7. Safely eject and boot on the actual device. Bring a Windows disk online only
    after QEMU/writing has finished if needed for removal.
 
@@ -215,7 +249,8 @@ storage drivers will not support portable boot.
 - The app never automatically offlines/unmounts a host disk. Guest installers
   can erase the target; Pi image writing is explicitly destructive.
 - Physical image-write handles are opened exclusively and capacity is checked
-  on the opened handle. Partial-write or verification failures are visible.
+  on the opened handle. A stale backup partition table at the end of the disk
+  is cleared and checked. Partial-write or verification failures are visible.
 - QEMU is invoked without a shell; ISO/CODE are read-only. VARS is copied.
 - Closing during an active operation is blocked. Force stop applies only to
   this app's QEMU child and requires a filesystem-corruption warning.
@@ -232,7 +267,7 @@ Python 3.11+ is recommended. For development on Ubuntu/Debian:
 
 ```sh
 sudo apt install qemu-system-x86 qemu-system-arm qemu-system-gui ovmf qemu-efi-aarch64 python3-venv python3-dev \
-    libgl1 libegl1 libxcb-cursor0 libxcb-icccm4 libxkbcommon-x11-0 \
+    wimtools libgl1 libegl1 libxcb-cursor0 libxcb-icccm4 libxkbcommon-x11-0 \
     libxcb-keysyms1 libxcb-xkb1 libxcb-shape0 libice6 libsm6
 python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
@@ -266,7 +301,7 @@ See [third-party notices](./THIRD-PARTY-NOTICES.txt) before redistribution.
 
 ## Validation and built-in diagnostics
 
-50 backend/GUI tests pass, including architecture routing, native Windows ARM
+Backend/GUI tests cover architecture routing, native Windows ARM
 host detection even under x64 emulation, real synthetic ISO
 EFI machine checks, raw/XZ staging, full read-back mismatch handling, disk
 replacement refusal, confirmation and harmless child-process tests.
@@ -275,9 +310,8 @@ against its published SHA512 and the matching source revision was retrieved.
 Physical USB installation, Windows deployment, physical ARM host execution and actual
 Surface/Pi boot remain unverified.
 An official Debian ARM64 netinst ISO was downloaded, SHA256 checked against
-Debian's published checksum, and booted through GRUB to the installer's language
-selection screen with the ARM VM
-ARM configuration using only a temporary regular-file disk.
+Debian's published checksum, written to a temporary regular-file disk and booted
+through GRUB to the installer's language selection screen without an ISO CD.
 
 `USBOSStudio.exe --self-test-report C:\path\to\report.json` exercises both
 embedded engines/firmware with temporary regular-file disks and a temporary

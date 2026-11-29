@@ -49,6 +49,7 @@ class GuiTests(unittest.TestCase):
         self.warning_patch.stop()
 
     def configure(self):
+        self.window.workflow.setCurrentIndex(self.window.workflow.findData("portable"))
         self.window.qemu.setText("qemu")
         self.window.code.setText("code.fd")
         self.window.variables.setText("vars.fd")
@@ -64,6 +65,16 @@ class GuiTests(unittest.TestCase):
         ])
         self.assertEqual(self.window.drives.count(), 1)
         self.assertEqual(self.window.drives.currentData(), USB)
+
+    def test_workflow_must_be_chosen_before_starting(self):
+        self.assertEqual(self.window.workflow.currentData(), "none")
+        self.assertFalse(self.window.install.isEnabled())
+        self.window.ack.setChecked(True)
+        with patch("usb_os_studio.gui.is_elevated", return_value=True), \
+                patch.object(self.window, "run_worker") as run:
+            self.window.start_vm(True)
+            run.assert_not_called()
+        self.assertIn("Choose what you want to create", self.window.log.toPlainText())
 
     def test_arm_target_updates_architecture_and_resets_consent(self):
         self.configure()
@@ -81,7 +92,44 @@ class GuiTests(unittest.TestCase):
             self.window.start_vm(True)
             writer.assert_called_once_with(USB)
 
+    def test_explicit_workflow_selection_and_pi_target(self):
+        self.window.workflow.setCurrentIndex(self.window.workflow.findData("pi"))
+        self.assertEqual(self.window.target.currentText(), "Raspberry Pi 5")
+        self.assertEqual(self.window.install.text(), "Write and verify Pi image to USB")
+        self.window.workflow.setCurrentIndex(self.window.workflow.findData("installer"))
+        self.assertEqual(self.window.target.currentText(), "Generic ARM64 UEFI device")
+        self.assertEqual(self.window.install.text(), "Create installer USB")
+        self.assertFalse(self.window.ack.isChecked())
+
+    def test_linux_installer_routes_to_writer_without_qemu(self):
+        self.window.workflow.setCurrentIndex(self.window.workflow.findData("installer"))
+        self.window.os_choice.setCurrentText("Ubuntu LTS")
+        self.window.ack.setChecked(True)
+        self.window.qemu.clear()
+        with patch("usb_os_studio.gui.is_elevated", return_value=True), \
+                patch.object(self.window, "start_installer") as writer:
+            self.window.start_vm(True)
+            writer.assert_called_once_with(USB)
+
+    def test_windows_installer_routes_to_installer_writer(self):
+        self.window.workflow.setCurrentIndex(self.window.workflow.findData("installer"))
+        self.window.os_choice.setCurrentText("Windows")
+        self.window.ack.setChecked(True)
+        with patch("usb_os_studio.gui.is_elevated", return_value=True), \
+                patch.object(self.window, "start_installer") as writer:
+            self.window.start_vm(True)
+            writer.assert_called_once_with(USB)
+
+    def test_installer_requires_exact_disk_confirmation(self):
+        self.window.iso.setText("installer.iso")
+        with patch("usb_os_studio.gui.QInputDialog.getText", return_value=("ERASE wrong", True)), \
+                patch.object(self.window, "run_worker") as run:
+            self.window.start_installer(USB)
+            run.assert_not_called()
+        self.assertIn("did not match", self.window.log.toPlainText())
+
     def test_unsupported_surface_linux_is_blocked_before_confirmation(self):
+        self.window.workflow.setCurrentIndex(self.window.workflow.findData("portable"))
         self.window.target.setCurrentText("Surface Pro 11 (Snapdragon)")
         self.window.os_choice.setCurrentText("Debian")
         self.window.ack.setChecked(True)

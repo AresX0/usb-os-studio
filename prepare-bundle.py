@@ -15,7 +15,8 @@ def prepare_notices(output: Path):
     notices = output / "licenses"
     notices.mkdir(exist_ok=True)
     versions = {}
-    for package in ("PySide6_Essentials", "shiboken6", "pycdlib", "PyInstaller"):
+    for package in ("PySide6_Essentials", "shiboken6", "pycdlib", "pyfatfs", "fs", "appdirs",
+                    "six", "setuptools", "PyInstaller"):
         dist = importlib.metadata.distribution(package)
         versions[package] = dist.version
         for file in dist.files or []:
@@ -45,6 +46,37 @@ def prepare_notices(output: Path):
         json.dumps({"python": sys.version, "packages": versions}, indent=2), encoding="utf-8",
     )
     shutil.copy2(Path(__file__).parent / "THIRD-PARTY-NOTICES.txt", notices)
+
+
+def prepare_linux_wim(output: Path):
+    executable = shutil.which("wimlib-imagex")
+    if not executable:
+        raise RuntimeError("Install wimtools before building a standalone Linux bundle.")
+    tools = output / "tools"
+    libraries = tools / "lib"
+    libraries.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(executable, tools / "wimlib-imagex")
+    pending = [Path(executable)]
+    visited = set()
+    while pending:
+        binary = pending.pop()
+        if binary in visited:
+            continue
+        visited.add(binary)
+        result = subprocess.run(["ldd", str(binary)], capture_output=True, text=True, check=True)
+        for line in result.stdout.splitlines():
+            if "not found" in line:
+                raise RuntimeError(f"Missing wimlib dependency: {line}")
+            fields = line.strip().split()
+            path = fields[2] if len(fields) > 2 and fields[1] == "=>" else (fields[0] if fields else "")
+            if path.startswith("/") and Path(path).is_file():
+                dependency = Path(path)
+                if dependency.name.startswith(("libc.so", "ld-linux", "libm.so", "libpthread.so", "libdl.so", "librt.so")):
+                    continue
+                destination = libraries / dependency.name
+                if not destination.exists():
+                    shutil.copy2(dependency, destination)
+                    pending.append(dependency)
 
 
 def main():
@@ -99,6 +131,7 @@ def main():
                     if not dest.exists():
                         shutil.copy2(dependency, dest)
                         pending.append(dependency)
+        prepare_linux_wim(output)
     prepare_notices(output)
     sources = output / "sources"
     sources.mkdir()

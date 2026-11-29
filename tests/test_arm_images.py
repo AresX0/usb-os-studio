@@ -2,6 +2,7 @@ import hashlib
 import io
 import lzma
 import struct
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -14,7 +15,8 @@ from usb_os_studio.core import (
     firmware_candidates, host_architecture, validate_profile,
 )
 from usb_os_studio.images import (
-    copy_and_verify, prepared_image, validate_iso_architecture, write_board_image,
+    copy_and_verify, copy_physical_image, prepared_image, prepared_installer_iso, validate_iso_architecture,
+    write_board_image, write_installer_iso,
 )
 
 
@@ -142,6 +144,17 @@ class ImageWriterTests(unittest.TestCase):
         data[1024:1032] = b"fixture!"
         return bytes(data)
 
+    def hybrid_iso(self, path, loader="BOOTAA64.EFI", machine=0xAA64):
+        ArchitectureTests().make_iso(path, loader, machine)
+        data = bytearray(path.read_bytes())
+        data.extend(b"\0" * (1024 * 1024 - len(data)))
+        data[510:512] = b"\x55\xaa"
+        data[450] = 0xEF
+        struct.pack_into("<I", data, 454, 1)
+        struct.pack_into("<I", data, 458, 100)
+        path.write_bytes(data)
+        return data
+
     def test_raw_and_xz_images_are_staged_and_hash_checked(self):
         with tempfile.TemporaryDirectory() as directory:
             data = self.image()
@@ -187,6 +200,12 @@ class ImageWriterTests(unittest.TestCase):
             with self.assertRaisesRegex(SafetyError, "mismatch"):
                 copy_and_verify(io.BytesIO(data), disk, len(data), "wrong-hash", lambda message: None)
 
+    def test_capacity_mismatch_does_not_write(self):
+        target = io.BytesIO(b"untouched")
+        with self.assertRaisesRegex(SafetyError, "does not fit"):
+            copy_physical_image(io.BytesIO(b"data"), target, 4, 3, "hash", lambda message: None)
+        self.assertEqual(target.getvalue(), b"untouched")
+
     def test_no_physical_open_when_privilege_is_missing(self):
         with patch("usb_os_studio.images.is_elevated", return_value=False), \
                 patch("usb_os_studio.images.open_physical_disk") as opener:
@@ -208,6 +227,78 @@ class ImageWriterTests(unittest.TestCase):
                 with self.assertRaisesRegex(SafetyError, "identity changed"):
                     write_board_image(image, disk, lambda message: None)
                 opener.assert_not_called()
+
+    def test_installer_iso_stages_and_checks_architecture_and_hybrid_partition(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "installer.iso"
+            data = self.hybrid_iso(path)
+            with prepared_installer_iso(path, len(data), "arm64", lambda message: None) as (staged, size, digest):
+                self.assertEqual(staged.read_bytes(), data)
+                self.assertEqual(size, len(data))
+                self.assertEqual(digest, hashlib.sha256(data).hexdigest())
+            self.assertFalse(staged.exists())
+            with self.assertRaisesRegex(SafetyError, "BOOTX64"):
+                with prepared_installer_iso(path, len(data), "x64", lambda message: None):
+                    self.fail("Wrong architecture accepted")
+            with self.assertRaisesRegex(SafetyError, "larger"):
+                with prepared_installer_iso(path, len(data) - 1, "arm64", lambda message: None):
+                    self.fail("Oversized image accepted")
+            data[450] = 0
+            path.write_bytes(data)
+            with self.assertRaisesRegex(SafetyError, "hybrid"):
+                with prepared_installer_iso(path, len(data), "arm64", lambda message: None):
+                    self.fail("Non-hybrid image accepted")
+
+    def test_installer_rechecks_identity_before_opening_disk(self):
+        from dataclasses import replace
+        disk = Disk(r"\\.\PhysicalDrive99" if sys.platform == "win32" else "/dev/sdz",
+                    "fixture", 1024 * 1024, "original", True, False, False, True)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "installer.iso"
+            self.hybrid_iso(path, "BOOTX64.EFI", 0x8664)
+            with patch("usb_os_studio.images.is_elevated", return_value=True), \
+                    patch("usb_os_studio.images.discover_disks", side_effect=[[disk], [replace(disk, identity="replacement")]]), \
+                    patch("usb_os_studio.images.open_physical_disk") as opener:
+                with self.assertRaisesRegex(SafetyError, "identity changed"):
+                    write_installer_iso(path, disk, "x64", lambda message: None)
+                opener.assert_not_called()
+
+    def test_non_hybrid_installer_never_opens_disk(self):
+        disk = Disk(r"\\.\PhysicalDrive99" if sys.platform == "win32" else "/dev/sdz",
+                    "fixture", 1024 * 1024, "original", True, False, False, True)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "installer.iso"
+            path.write_bytes(b"\0" * (1024 * 1024))
+            with patch("usb_os_studio.images.is_elevated", return_value=True), \
+                    patch("usb_os_studio.images.discover_disks", return_value=[disk]), \
+                    patch("usb_os_studio.images.open_physical_disk") as opener:
+                with self.assertRaisesRegex(SafetyError, "hybrid"):
+                    write_installer_iso(path, disk, "x64", lambda message: None)
+                opener.assert_not_called()
+
+    def test_installer_writer_uses_verified_regular_file_target(self):
+        from contextlib import contextmanager
+        disk = Disk(r"\\.\PhysicalDrive99" if sys.platform == "win32" else "/dev/sdz",
+                    "fixture", 1024 * 1024 + 128 * 1024, "original", True, False, False, True)
+        with tempfile.TemporaryDirectory() as directory, tempfile.TemporaryFile("w+b") as output:
+            path = Path(directory) / "installer.iso"
+            data = self.hybrid_iso(path, "BOOTX64.EFI", 0x8664)
+            output.write(b"\xff" * disk.size)
+
+            @contextmanager
+            def open_fixture(selected, size):
+                self.assertEqual(selected, disk)
+                self.assertEqual(size, len(data))
+                yield output
+
+            with patch("usb_os_studio.images.is_elevated", return_value=True), \
+                    patch("usb_os_studio.images.discover_disks", return_value=[disk]), \
+                    patch("usb_os_studio.images.open_physical_disk", side_effect=open_fixture):
+                digest = write_installer_iso(path, disk, "x64", lambda message: None)
+            output.seek(0)
+            self.assertEqual(output.read(len(data)), data)
+            self.assertEqual(output.read(), b"\0" * (128 * 1024))
+            self.assertEqual(digest, hashlib.sha256(data).hexdigest())
 
 
 if __name__ == "__main__":
