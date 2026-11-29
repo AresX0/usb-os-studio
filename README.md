@@ -231,7 +231,9 @@ Read-back verification proves the written image bytes, not hardware bootability.
 Python 3.11+ is recommended. For development on Ubuntu/Debian:
 
 ```sh
-sudo apt install qemu-system-x86 qemu-system-arm qemu-system-gui ovmf qemu-efi-aarch64 python3-venv python3-dev
+sudo apt install qemu-system-x86 qemu-system-arm qemu-system-gui ovmf qemu-efi-aarch64 python3-venv python3-dev \
+    libgl1 libegl1 libxcb-cursor0 libxcb-icccm4 libxkbcommon-x11-0 \
+    libxcb-keysyms1 libxcb-xkb1 libxcb-shape0 libice6 libsm6
 python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
 .venv/bin/python -m usb_os_studio
@@ -258,6 +260,8 @@ On Linux use `python3 prepare-bundle.py ...`, then
 The build refuses to silently produce an EXE without its engine bundle.
 PyInstaller is not a cross-compiler: build Linux ARM64 in an ARM64 environment
 and Linux x64 in x64. The Windows executable is unsigned.
+Linux packaging excludes the unused optional Qt WebP decoder, whose ARM wheel
+can link an obsolete system-library ABI. PNG documentation assets remain supported.
 See [third-party notices](./THIRD-PARTY-NOTICES.txt) before redistribution.
 
 ## Validation and built-in diagnostics
