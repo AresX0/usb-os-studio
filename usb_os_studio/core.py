@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import ctypes
 import json
 import os
@@ -243,7 +244,10 @@ def is_elevated() -> bool:
     return hasattr(os, "geteuid") and os.geteuid() == 0
 
 
-def validate_target(selected: Disk, fresh: list[Disk], host: str, minimum: int) -> Disk:
+def validate_target(
+    selected: Disk, fresh: list[Disk], host: str, minimum: int, *,
+    require_offline: bool = True, require_writable: bool = True,
+) -> Disk:
     matches = [d for d in fresh if d.path == selected.path]
     if len(matches) != 1:
         raise SafetyError("Selected disk disappeared or became ambiguous. Refresh the drive list.")
@@ -256,12 +260,12 @@ def validate_target(selected: Disk, fresh: list[Disk], host: str, minimum: int) 
         raise SafetyError("Multiple disks report this identity. Refusing ambiguous disk access.")
     if not disk.usb or disk.system:
         raise SafetyError("Only non-system USB disks are allowed. Internal/system disks are blocked.")
-    if disk.readonly:
+    if require_writable and disk.readonly:
         raise SafetyError("The selected disk is read-only.")
     if host == "win32":
         if not re.fullmatch(r"\\\\\.\\PhysicalDrive\d+", disk.path):
             raise SafetyError("Invalid Windows physical-disk path.")
-        if not disk.offline:
+        if require_offline and not disk.offline:
             raise SafetyError("Take this USB disk OFFLINE in Windows Disk Management first.")
     elif host.startswith("linux"):
         if not re.fullmatch(r"/dev/[a-zA-Z0-9_-]+", disk.path):
@@ -273,6 +277,127 @@ def validate_target(selected: Disk, fresh: list[Disk], host: str, minimum: int) 
     if disk.size < minimum:
         raise SafetyError(f"This OS needs a USB disk of at least {minimum / 1024**3:.0f} GiB.")
     return disk
+
+
+WINDOWS_SET_DISK_STATE = r"""
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new()
+$request = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{request}')) | ConvertFrom-Json
+$all = @(Get-Disk)
+$matching = @($all | Where-Object { ([string]$_.UniqueId).Trim() -ceq $request.identity })
+if ($matching.Count -ne 1) { throw 'Disk identity is missing or ambiguous; disk state was not changed.' }
+$disk = $matching[0]
+if ($disk.Number -ne $request.number -or [string]$disk.FriendlyName -cne $request.model -or
+    [string]$disk.Size -cne $request.size -or [string]$disk.BusType -ne 'USB' -or
+    $disk.IsBoot -or $disk.IsSystem) {
+    throw 'Disk identity or safety properties changed; disk state was not changed.'
+}
+$partitions = @(Get-Partition -DiskNumber $disk.Number -ErrorAction Stop)
+if (@($partitions | Where-Object { $_.IsBoot -or $_.IsSystem }).Count -gt 0) {
+    throw 'System or boot partitions detected; disk state was not changed.'
+}
+if ($request.property -eq 'offline') {
+    if ($request.value -and $disk.IsReadOnly) { throw 'The selected disk is read-only.' }
+    $changed = [bool]$disk.IsOffline -ne [bool]$request.value
+    if ($changed) { Set-Disk -InputObject $disk -IsOffline ([bool]$request.value) -ErrorAction Stop }
+} elseif ($request.property -eq 'readonly') {
+    if ($request.value) { throw 'Only clearing read-only is supported.' }
+    $changed = [bool]$disk.IsReadOnly
+    if ($changed) { Set-Disk -InputObject $disk -IsReadOnly $false -ErrorAction Stop }
+} else {
+    throw 'Invalid disk operation.'
+}
+$after = Get-Disk -Number $request.number -ErrorAction Stop
+if (([string]$after.UniqueId).Trim() -cne $request.identity -or
+    ($request.property -eq 'offline' -and [bool]$after.IsOffline -ne [bool]$request.value) -or
+    ($request.property -eq 'readonly' -and [bool]$after.IsReadOnly -ne [bool]$request.value)) {
+    throw 'Disk state could not be verified.'
+}
+@{ changed = [bool]$changed; value = [bool]$request.value } | ConvertTo-Json -Compress
+"""
+
+
+def set_windows_disk_state(disk: Disk, property_name: str, value: bool) -> bool:
+    if property_name not in ("offline", "readonly") or (property_name == "readonly" and value):
+        raise SafetyError("Invalid Windows disk state operation.")
+    match = re.fullmatch(r"\\\\\.\\PhysicalDrive(\d+)", disk.path)
+    if not match or not disk.identity:
+        raise SafetyError("Invalid disk path or missing identity; disk state was not changed.")
+    request = base64.b64encode(json.dumps({
+        "number": int(match.group(1)), "identity": disk.identity, "model": disk.model,
+        "size": str(disk.size), "property": property_name, "value": value,
+    }).encode("utf-8")).decode("ascii")
+    result = run_json([
+        "powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+        WINDOWS_SET_DISK_STATE.replace("{request}", request),
+    ])
+    if (not isinstance(result, dict) or result.get("value") is not value or
+            type(result.get("changed")) is not bool):
+        raise SafetyError("Windows did not confirm the requested disk state. Check Disk Management.")
+    return result["changed"]
+
+
+class DiskAccess:
+    def __init__(self, selected: Disk, host: str, minimum: int):
+        self.selected = selected
+        self.host = host
+        self.minimum = minimum
+        self.restore_needed = False
+
+    def acquire(self) -> Disk:
+        if not is_elevated():
+            raise SafetyError("Administrator/root access is required.")
+        fresh = validate_target(
+            self.selected, discover_disks(), self.host, self.minimum,
+            require_offline=False, require_writable=self.host != "win32",
+        )
+        if self.host == "win32" and fresh.readonly:
+            try:
+                set_windows_disk_state(fresh, "readonly", False)
+            except SafetyError as exc:
+                raise SafetyError(
+                    f"Could not clear the USB disk's read-only flag: {exc} "
+                    "Hardware or policy protection may prevent writing. Check Disk Management."
+                ) from exc
+        if self.host == "win32" and not fresh.offline:
+            try:
+                self.restore_needed = set_windows_disk_state(fresh, "offline", True)
+            except SafetyError as exc:
+                raise SafetyError(
+                    f"Could not take the USB disk offline: {exc} "
+                    "Its state may have changed; check Disk Management."
+                ) from exc
+        try:
+            return validate_target(self.selected, discover_disks(), self.host, self.minimum)
+        except (SafetyError, OSError, ValueError, TypeError) as exc:
+            self.release_after_error(exc)
+            raise
+
+    def release(self) -> None:
+        if self.restore_needed:
+            set_windows_disk_state(self.selected, "offline", False)
+            self.restore_needed = False
+
+    def release_after_error(self, original: Exception) -> None:
+        try:
+            self.release()
+        except (SafetyError, OSError, ValueError, TypeError) as exc:
+            raise SafetyError(
+                f"{original}\nCould not bring the USB disk back online: {exc}. Check Disk Management."
+            ) from exc
+
+    def __enter__(self) -> Disk:
+        return self.acquire()
+
+    def __exit__(self, exc_type, exc, traceback) -> bool:
+        if exc is not None:
+            self.release_after_error(exc)
+        else:
+            try:
+                self.release()
+            except (SafetyError, OSError, ValueError, TypeError) as error:
+                raise SafetyError(f"Could not bring the USB disk back online: {error}. Check Disk Management.") from error
+        return False
 
 
 def validate_iso(path: Path) -> Path:

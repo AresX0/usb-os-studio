@@ -139,10 +139,11 @@ for board images.
    app will not start if elevation is declined. The embedded engine/firmware
    is selected automatically. Source launches without elevation still allow
    discovery, but physical writes are blocked.
-2. Connect an expendable USB SSD. In Windows Disk Management, identify it by
-   model/capacity and take **only that USB disk offline**. Some removable flash
-   drives cannot be taken offline; the app refuses them. Use a suitable external
-   USB SSD or Linux instead.
+2. Connect an expendable USB SSD and identify it by model and capacity. After
+   confirmation, the app attempts to clear its Windows read-only flag and take it
+   offline. It leaves the disk writable and brings it online afterward if the app
+   took it offline. Some disks cannot be changed because of hardware, policy or
+   device limitations; the app refuses to write to them.
 3. Select the desired creation workflow, OS, image architecture, target hardware
    and ISO or Pi disk image.
 4. Read the guide, acknowledge the exact model/architecture and confirm the
@@ -245,10 +246,13 @@ storage drivers will not support portable boot.
 - Internal and known system disks are hidden. Empty/ambiguous identities fail.
 - Administrator/root, acknowledgment and confirmation of the selected disk are required.
 - Identity, path, model, capacity, read-only status and usage are rechecked.
-- Windows disks must be offline. Linux descendants must all be unmounted,
-  including encrypted/LVM devices and swap.
-- The app never automatically offlines/unmounts a host disk. Guest installers
-  can erase the target; Pi image writing is explicitly destructive.
+- After confirmation, the app clears the selected Windows disk's read-only flag
+  if necessary, takes it offline and restores it online if the app took it
+  offline. It leaves the disk writable. A failure or abrupt termination may
+  require checking its state in Disk Management.
+- Linux descendants must all be unmounted, including encrypted/LVM devices and
+  swap; the app does not unmount them. Guest installers can erase the target;
+  Pi image writing is explicitly destructive.
 - Physical image-write handles are opened exclusively and capacity is checked
   on the opened handle. A stale backup partition table at the end of the disk
   is cleared and checked. Partial-write or verification failures are visible.

@@ -1,12 +1,13 @@
 import tempfile
+import sys
 import unittest
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 from usb_os_studio.core import (
-    Disk, SafetyError, build_command, parse_linux, parse_windows,
-    run_json, validate_iso, validate_target,
+    Disk, DiskAccess, SafetyError, build_command, parse_linux, parse_windows,
+    run_json, set_windows_disk_state, validate_iso, validate_target,
     validate_engine,
 )
 
@@ -42,6 +43,87 @@ class DiskSafetyTests(unittest.TestCase):
         for fresh, host in cases:
             with self.subTest(fresh=fresh, host=host), self.assertRaises(SafetyError):
                 validate_target(USB, fresh, host, 64 * GIB)
+
+    def test_windows_access_clears_readonly_and_restores_online(self):
+        online = replace(USB, offline=False, readonly=True)
+        offline = replace(online, offline=True, readonly=False)
+        with patch("usb_os_studio.core.is_elevated", return_value=True), \
+                patch("usb_os_studio.core.discover_disks", side_effect=[[online], [offline]]), \
+                patch("usb_os_studio.core.set_windows_disk_state", return_value=True) as change:
+            with DiskAccess(online, "win32", 32 * GIB) as fresh:
+                self.assertEqual(fresh, offline)
+            self.assertEqual(change.call_args_list, [
+                call(online, "readonly", False),
+                call(online, "offline", True),
+                call(online, "offline", False),
+            ])
+
+    def test_already_offline_disk_stays_offline(self):
+        with patch("usb_os_studio.core.is_elevated", return_value=True), \
+                patch("usb_os_studio.core.discover_disks", return_value=[USB]), \
+                patch("usb_os_studio.core.set_windows_disk_state") as change:
+            with DiskAccess(USB, "win32", 32 * GIB):
+                pass
+            change.assert_not_called()
+
+    def test_changed_disk_is_never_modified(self):
+        online = replace(USB, offline=False, readonly=True)
+        with patch("usb_os_studio.core.is_elevated", return_value=True), \
+                patch("usb_os_studio.core.discover_disks", return_value=[replace(online, identity="other")]), \
+                patch("usb_os_studio.core.set_windows_disk_state") as change:
+            with self.assertRaisesRegex(SafetyError, "identity changed"):
+                DiskAccess(online, "win32", 32 * GIB).acquire()
+            change.assert_not_called()
+
+    def test_failed_operation_restores_online_and_reports_restore_failure(self):
+        online = replace(USB, offline=False)
+        with patch("usb_os_studio.core.is_elevated", return_value=True), \
+                patch("usb_os_studio.core.discover_disks", side_effect=[[online], [USB]]), \
+                patch("usb_os_studio.core.set_windows_disk_state", side_effect=[True, SafetyError("blocked")]):
+            with self.assertRaisesRegex(SafetyError, "write failed.*(?s:.*)back online"):
+                with DiskAccess(online, "win32", 32 * GIB):
+                    raise SafetyError("write failed")
+
+    def test_readonly_override_failure_never_offlines_disk(self):
+        online = replace(USB, offline=False, readonly=True)
+        with patch("usb_os_studio.core.is_elevated", return_value=True), \
+                patch("usb_os_studio.core.discover_disks", return_value=[online]), \
+                patch("usb_os_studio.core.set_windows_disk_state", side_effect=SafetyError("blocked")) as change:
+            with self.assertRaisesRegex(SafetyError, "read-only flag"):
+                DiskAccess(online, "win32", 32 * GIB).acquire()
+            change.assert_called_once_with(online, "readonly", False)
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows PowerShell required")
+    def test_windows_state_script_with_simulated_disk(self):
+        prefix = r"""
+$script:disk = [PSCustomObject]@{
+    Number=3; UniqueId='unique-123'; FriendlyName='External SSD'; Size=[uint64]137438953472
+    BusType='USB'; IsBoot=$false; IsSystem=$false; IsOffline=$false; IsReadOnly=$true
+}
+function Get-Disk { [CmdletBinding()] param([int]$Number) $script:disk }
+function Get-Partition { [CmdletBinding()] param([int]$DiskNumber) @() }
+function Set-Disk {
+    [CmdletBinding()] param($InputObject,[bool]$IsOffline,[bool]$IsReadOnly)
+    if ($PSBoundParameters.ContainsKey('IsOffline')) { $InputObject.IsOffline=$IsOffline }
+    if ($PSBoundParameters.ContainsKey('IsReadOnly')) { $InputObject.IsReadOnly=$IsReadOnly }
+}
+"""
+
+        def simulated(args):
+            return run_json([*args[:-1], prefix + args[-1]])
+
+        with patch("usb_os_studio.core.run_json", side_effect=simulated):
+            self.assertTrue(set_windows_disk_state(USB, "readonly", False))
+            self.assertFalse(set_windows_disk_state(USB, "offline", False))
+            with self.assertRaisesRegex(SafetyError, "identity"):
+                set_windows_disk_state(replace(USB, identity="different"), "readonly", False)
+            prefix = prefix.replace("IsReadOnly=$true", "IsReadOnly=$false")
+            self.assertTrue(set_windows_disk_state(USB, "offline", True))
+            prefix = prefix.replace("IsOffline=$false", "IsOffline=$true")
+            self.assertTrue(set_windows_disk_state(USB, "offline", False))
+            prefix = prefix.replace("IsSystem=$false", "IsSystem=$true")
+            with self.assertRaisesRegex(SafetyError, "safety"):
+                set_windows_disk_state(USB, "offline", False)
 
     def test_minimum_size_is_enforced(self):
         small = replace(USB, size=16 * GIB)

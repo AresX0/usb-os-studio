@@ -3,7 +3,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -173,21 +173,22 @@ class GuiTests(unittest.TestCase):
             template.write_bytes(b"template-unchanged")
             prepared = []
 
-            def capture(function, callback):
+            def capture(function, callback, with_progress=False):
                 prepared.append(function())
 
             with patch("usb_os_studio.gui.is_elevated", return_value=True), \
                     patch("usb_os_studio.gui.QMessageBox.warning", return_value=QMessageBox.StandardButton.Yes), \
+                    patch("usb_os_studio.gui.DiskAccess") as access, \
                     patch("usb_os_studio.gui.validate_engine", return_value=(Path("qemu"), Path("code.fd"), template)), \
-                    patch("usb_os_studio.gui.discover_disks", return_value=[USB]), \
                     patch("usb_os_studio.gui.QStandardPaths.writableLocation", return_value=directory), \
                     patch("usb_os_studio.gui.validate_iso") as iso_validator, \
                     patch.object(self.window, "run_worker", side_effect=capture):
+                access.return_value.acquire.return_value = USB
                 self.window.start_vm(False)
                 self.window.start_vm(False)
                 iso_validator.assert_not_called()
             self.assertNotEqual(prepared[0][1], prepared[1][1])
-            for command, private_vars, install in prepared:
+            for command, private_vars, install, _ in prepared:
                 self.assertFalse(install)
                 self.assertFalse(any("installiso" in part for part in command))
                 self.assertEqual(private_vars.read_bytes(), b"template-unchanged")
@@ -208,7 +209,7 @@ class GuiTests(unittest.TestCase):
 
     def test_real_child_process_normal_exit_is_not_installation_success(self):
         self.window.set_busy(True)
-        self.window.launch_vm(([sys.executable, "-c", "print('harmless guest process')"], Path("vars.fd"), True))
+        self.window.launch_vm(([sys.executable, "-c", "print('harmless guest process')"], Path("vars.fd"), True, None))
         self.wait_for_process()
         self.assertIsNone(self.window.process)
         self.assertFalse(self.window.busy)
@@ -217,7 +218,7 @@ class GuiTests(unittest.TestCase):
 
     def test_real_child_process_failure_is_visible(self):
         self.window.set_busy(True)
-        self.window.launch_vm(([sys.executable, "-c", "import sys; sys.exit(3)"], Path("vars.fd"), True))
+        self.window.launch_vm(([sys.executable, "-c", "import sys; sys.exit(3)"], Path("vars.fd"), True, None))
         self.wait_for_process()
         self.assertIsNone(self.window.process)
         self.assertIn("incomplete", self.window.status.text())
@@ -225,11 +226,45 @@ class GuiTests(unittest.TestCase):
 
     def test_failed_child_launch_is_visible_and_unlocks_gui(self):
         self.window.set_busy(True)
-        self.window.launch_vm((["nonexistent-usb-os-studio-engine"], Path("vars.fd"), True))
+        self.window.launch_vm((["nonexistent-usb-os-studio-engine"], Path("vars.fd"), True, None))
         self.wait_for_process()
         self.assertIsNone(self.window.process)
         self.assertFalse(self.window.busy)
         self.dialog.assert_called()
+
+    def test_progress_bar_tracks_write_and_verification(self):
+        self.window.set_busy(True)
+        self.assertEqual(self.window.progress.maximum(), 0)
+        self.window.update_progress("Writing USB: 42% - do not disconnect")
+        self.assertEqual(self.window.progress.value(), 42)
+        self.window.update_progress("Verifying USB read-back: 80%")
+        self.assertEqual(self.window.progress.value(), 80)
+        self.window.update_progress("Preparing USB")
+        self.assertEqual(self.window.progress.maximum(), 0)
+        self.window.set_busy(False)
+
+    def test_windows_confirmation_explains_disk_state_changes(self):
+        with patch("usb_os_studio.gui.sys.platform", "win32"), \
+                patch("usb_os_studio.gui.QMessageBox.warning", return_value=QMessageBox.StandardButton.No) as confirm:
+            self.assertFalse(self.window.confirm_disk(USB, "Confirm", "Disk warning"))
+        message = confirm.call_args.args[2]
+        self.assertIn("offline", message)
+        self.assertIn("back online", message)
+        self.assertIn("read-only", message)
+        self.assertIn("leave it writable", message)
+
+    def test_vm_disk_is_restored_before_finishing(self):
+        access = Mock(restore_needed=True)
+        self.window.vm_disk_access = access
+        finished = Mock()
+
+        def run(function, callback):
+            callback(function())
+
+        with patch.object(self.window, "run_worker", side_effect=run):
+            self.window.finish_vm_disk_access(finished)
+        access.release.assert_called_once_with()
+        finished.assert_called_once_with()
 
 
 if __name__ == "__main__":

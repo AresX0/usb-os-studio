@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 import shutil
 import subprocess
 import sys
@@ -13,14 +14,14 @@ from PySide6.QtCore import (
 from PySide6.QtGui import QCloseEvent, QDesktopServices
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QFileDialog, QFormLayout, QGroupBox,
-    QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMessageBox,
+    QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMessageBox, QProgressBar,
     QPushButton, QScrollArea, QSpinBox, QTextBrowser, QTextEdit, QVBoxLayout, QWidget,
 )
 
 from .core import (
-    ARCHITECTURES, DOWNLOADS, TARGETS, Disk, SafetyError, build_command, default_qemu,
+    ARCHITECTURES, DOWNLOADS, TARGETS, Disk, DiskAccess, SafetyError, build_command, default_qemu,
     discover_disks, firmware_candidates, is_elevated, validate_engine, validate_iso,
-    validate_target, download_url, host_architecture, resource_root, validate_profile,
+    download_url, host_architecture, resource_root, validate_profile,
 )
 from .images import validate_iso_architecture, write_board_image, write_installer_iso
 from .diagnostics import engine_environment
@@ -56,9 +57,10 @@ It extracts these into a temporary directory automatically; no separate install
 or runtime download is required. Source builds need a prepared native engine bundle.
 The Windows EXE requests Administrator access at startup. Run source builds as
 Administrator on Windows, or as root on Linux using your desktop's supported
-privilege-launch method. On Windows, take only the selected
-USB disk OFFLINE in Disk Management. On Linux, unmount all its partitions and
-disable any swap on it. Do not unplug or reconnect it during the operation.
+privilege-launch method. After confirmation, Windows attempts to clear the selected
+USB disk's read-only flag and take it offline. The disk is left writable and is
+brought back online if the app took it offline. On Linux, unmount all its
+partitions and disable any swap on it. Do not unplug or reconnect it during the operation.
 Disable desktop automount for the duration.</p>
 <h3>2. Install</h3>
 <p>Choose the ISO and USB disk. Check the disk details and confirm the warning.
@@ -138,6 +140,7 @@ class MainWindow(QMainWindow):
         self.worker: Worker | None = None
         self.vm_failed = False
         self.stopping = False
+        self.vm_disk_access: DiskAccess | None = None
 
         root = QWidget()
         layout = QVBoxLayout(root)
@@ -250,6 +253,10 @@ class MainWindow(QMainWindow):
         self.status = QLabel("Ready. No disk writes occur before explicit physical USB confirmation.")
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 100)
+        self.progress.setValue(0)
+        layout.addWidget(self.progress)
         self.guide = QTextBrowser()
         self.guide.setHtml(GUIDE)
         self.guide.setMinimumHeight(210)
@@ -395,6 +402,11 @@ class MainWindow(QMainWindow):
 
     def set_busy(self, busy: bool):
         self.busy = busy
+        if busy:
+            self.progress.setRange(0, 0)
+        else:
+            self.progress.setRange(0, 100)
+            self.progress.setValue(0)
         self.settings.setEnabled(not busy)
         self.ack.setEnabled(not busy)
         self.install.setEnabled(not busy and self.workflow.currentData() != "none")
@@ -413,8 +425,17 @@ class MainWindow(QMainWindow):
         worker.signals.error.connect(self.fail)
         self.worker = worker
         if with_progress:
-            worker.signals.progress.connect(self.status.setText)
+            worker.signals.progress.connect(self.update_progress)
         self.pool.start(worker)
+
+    def update_progress(self, message: str):
+        self.status.setText(message)
+        match = re.match(r"(?:Writing USB|Verifying USB read-back): (\d{1,3})%", message)
+        if match and int(match.group(1)) <= 100:
+            self.progress.setRange(0, 100)
+            self.progress.setValue(int(match.group(1)))
+        else:
+            self.progress.setRange(0, 0)
 
     def refresh_drives(self):
         if self.busy:
@@ -449,10 +470,17 @@ class MainWindow(QMainWindow):
         self.disk_detail.setText(
             f"Identity: {disk.identity or 'MISSING - installation blocked'}; "
             f"{state}; {'read-only' if disk.readonly else 'writable'}. "
-            "The app rechecks identity and usage before launch."
+            "Refresh to update; the app rechecks disk state before launch."
         )
 
     def confirm_disk(self, disk: Disk, title: str, warning: str) -> bool:
+        if sys.platform == "win32":
+            warning += (
+                "\n\nWindows will take this disk offline, interrupting access from other programs, "
+                "and bring it back online when finished "
+                "if it was online before. If it is read-only, Windows will try to remove "
+                "that protection and leave it writable.\n\nApprove these changes?"
+            )
         return QMessageBox.warning(
             self, title, f"{disk.label}\nIdentity: {disk.identity}\n\n{warning}",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
@@ -519,7 +547,7 @@ class MainWindow(QMainWindow):
             return
         self.vm_failed = False
         self.stopping = False
-        self.status.setText("Validating ISO, engine, firmware and fresh disk identity...")
+        self.status.setText("Validating files and preparing the confirmed USB disk...")
         qemu, code, variables = (Path(f.text()) for f in (self.qemu, self.code, self.variables))
         iso_text = self.iso.text()
         minimum = 64 * 1024**3 if self.os_choice.currentText() == "Windows" else 32 * 1024**3
@@ -536,15 +564,20 @@ class MainWindow(QMainWindow):
             key = hashlib.sha256(f"{disk.identity}|{disk.size}".encode()).hexdigest()
             private_vars = state_dir / f"{key}-{uuid.uuid4().hex}.fd"
             shutil.copyfile(template, private_vars)
-            fresh = validate_target(disk, discover_disks(), sys.platform, minimum)
-            # Disk discovery is deliberately last, immediately before starting QEMU.
-            return build_command(
-                engine, firmware, private_vars, iso, fresh,
-                memory, install, acceleration,
-                architecture,
-            ), private_vars, install
+            access = DiskAccess(disk, sys.platform, minimum)
+            fresh = access.acquire()
+            try:
+                command = build_command(
+                    engine, firmware, private_vars, iso, fresh,
+                    memory, install, acceleration,
+                    architecture,
+                )
+            except (SafetyError, OSError, ValueError, TypeError) as exc:
+                access.release_after_error(exc)
+                raise
+            return command, private_vars, install, access
 
-        self.run_worker(prepare, self.launch_vm)
+        self.run_worker(prepare, self.launch_vm, with_progress=True)
 
     def start_image(self, disk: Disk):
         if not self.iso.text().strip():
@@ -559,11 +592,13 @@ class MainWindow(QMainWindow):
         ):
             return
         source = Path(self.iso.text())
+        self.status.setText("Preparing the confirmed USB disk...")
 
         def write():
             if self.worker is None:
                 raise SafetyError("Image worker is unavailable; no USB write allowed.")
-            return write_board_image(source, disk, self.worker.signals.progress.emit)
+            with DiskAccess(disk, sys.platform, 1024 * 1024):
+                return write_board_image(source, disk, self.worker.signals.progress.emit)
 
         self.run_worker(write, self.image_finished, with_progress=True)
 
@@ -581,10 +616,12 @@ class MainWindow(QMainWindow):
             return
         architecture = self.architecture.currentText()
         windows = self.os_choice.currentText() == "Windows"
+        self.status.setText("Preparing the confirmed USB disk...")
 
         def write():
             writer = write_windows_installer if windows else write_installer_iso
-            return writer(source, disk, architecture, self.worker.signals.progress.emit)
+            with DiskAccess(disk, sys.platform, 1024 * 1024):
+                return writer(source, disk, architecture, self.worker.signals.progress.emit)
 
         self.run_worker(write, self.installer_finished, with_progress=True)
 
@@ -604,20 +641,27 @@ class MainWindow(QMainWindow):
         self.log.append(f"Written-image SHA256: {digest}. Hardware boot has not been verified.")
 
     def launch_vm(self, prepared):
-        command, private_vars, install = prepared
+        command, private_vars, install, self.vm_disk_access = prepared
         self.log.append(f"Guest NVRAM: {private_vars}")
         self.log.append("Starting QEMU. Only the confirmed USB disk is attached as writable OS storage.")
-        self.process = QProcess(self)
-        environment = QProcessEnvironment()
-        for key, value in engine_environment(Path(command[0])).items():
-            environment.insert(key, value)
-        self.process.setProcessEnvironment(environment)
-        self.process.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
-        self.process.readyReadStandardOutput.connect(self.read_output)
-        self.process.errorOccurred.connect(self.process_error)
-        self.process.finished.connect(self.vm_finished)
-        self.process.started.connect(self.vm_started)
-        self.process.start(command[0], command[1:])
+        try:
+            self.process = QProcess(self)
+            environment = QProcessEnvironment()
+            for key, value in engine_environment(Path(command[0])).items():
+                environment.insert(key, value)
+            self.process.setProcessEnvironment(environment)
+            self.process.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+            self.process.readyReadStandardOutput.connect(self.read_output)
+            self.process.errorOccurred.connect(self.process_error)
+            self.process.finished.connect(self.vm_finished)
+            self.process.started.connect(self.vm_started)
+            self.process.start(command[0], command[1:])
+        except (OSError, ValueError, TypeError, RuntimeError) as exc:
+            if self.process:
+                self.process.deleteLater()
+            self.process = None
+            message = f"QEMU could not start: {exc}"
+            self.finish_vm_disk_access(lambda: self.fail(message))
 
     def vm_started(self):
         self.status.setText("VM running. Use the QEMU window; shut down the guest normally when finished.")
@@ -638,7 +682,22 @@ class MainWindow(QMainWindow):
                 self.process.deleteLater()
             self.process = None
             self.stop.setEnabled(False)
-            self.fail(f"QEMU could not start: {message}")
+            self.finish_vm_disk_access(lambda: self.fail(f"QEMU could not start: {message}"))
+
+    def finish_vm_disk_access(self, callback):
+        access, self.vm_disk_access = self.vm_disk_access, None
+        if access is None or not access.restore_needed:
+            callback()
+            return
+        self.status.setText("Bringing the USB disk back online...")
+
+        def restore():
+            try:
+                access.release()
+            except (SafetyError, OSError, ValueError, TypeError) as exc:
+                raise SafetyError(f"Could not bring the USB disk back online: {exc}. Check Disk Management.") from exc
+
+        self.run_worker(restore, lambda _: callback())
 
     def vm_finished(self, code: int, exit_status):
         self.read_output()
@@ -647,19 +706,23 @@ class MainWindow(QMainWindow):
             self.process.deleteLater()
         self.process = None
         self.stop.setEnabled(False)
-        self.set_busy(False)
-        if failed or self.stopping:
-            self.status.setText("VM failed or was force-stopped. The USB may contain an incomplete installation.")
-            QMessageBox.warning(
-                self, "VM did not finish normally",
-                f"QEMU exit code: {code}. Review its output. Do not assume this USB is bootable.",
-            )
-        else:
-            self.status.setText(
-                "QEMU closed normally; installation success is NOT verified. "
-                "Check the portable EFI bootloader, test without the ISO, and test on the real device."
-            )
         self.log.append(f"QEMU exited with code {code}.")
+
+        def finished():
+            self.set_busy(False)
+            if failed or self.stopping:
+                self.status.setText("VM failed or was force-stopped. The USB may contain an incomplete installation.")
+                QMessageBox.warning(
+                    self, "VM did not finish normally",
+                    f"QEMU exit code: {code}. Review its output. Do not assume this USB is bootable.",
+                )
+            else:
+                self.status.setText(
+                    "QEMU closed normally; installation success is NOT verified. "
+                    "Check the portable EFI bootloader, test without the ISO, and test on the real device."
+                )
+
+        self.finish_vm_disk_access(finished)
 
     def stop_vm(self):
         if not self.process:
