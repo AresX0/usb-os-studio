@@ -13,7 +13,7 @@ from PySide6.QtCore import (
 from PySide6.QtGui import QCloseEvent, QDesktopServices
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QFileDialog, QFormLayout, QGroupBox,
-    QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMainWindow, QMessageBox,
+    QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMessageBox,
     QPushButton, QScrollArea, QSpinBox, QTextBrowser, QTextEdit, QVBoxLayout, QWidget,
 )
 
@@ -54,14 +54,15 @@ exact model. Windows on Pi is not supported.</p>
 <p>The standalone Windows EXE bundles QEMU, its DLLs and x64/ARM64 UEFI firmware.
 It extracts these into a temporary directory automatically; no separate install
 or runtime download is required. Source builds need a prepared native engine bundle.
-Run this app as Administrator on Windows, or as root on Linux using your
-desktop's supported privilege-launch method. On Windows, take only the selected
+The Windows EXE requests Administrator access at startup. Run source builds as
+Administrator on Windows, or as root on Linux using your desktop's supported
+privilege-launch method. On Windows, take only the selected
 USB disk OFFLINE in Disk Management. On Linux, unmount all its partitions and
 disable any swap on it. Do not unplug or reconnect it during the operation.
 Disable desktop automount for the duration.</p>
 <h3>2. Install</h3>
-<p>Choose the ISO and USB disk. Read the confirmation and type the exact erasure
-phrase. Complete the installer in the QEMU window. Select the single writable
+<p>Choose the ISO and USB disk. Check the disk details and confirm the warning.
+Complete the installer in the QEMU window. Select the single writable
 target disk (SATA on x64, USB on ARM64), GPT partitioning and an EFI System Partition (ESP). Install the
 bootloader on that USB disk, never on a host disk. No host disks are exposed.</p>
 <p><b>Ubuntu:</b> use its installer ISO. <b>Debian/Kali:</b> choose a matching-architecture
@@ -451,6 +452,13 @@ class MainWindow(QMainWindow):
             "The app rechecks identity and usage before launch."
         )
 
+    def confirm_disk(self, disk: Disk, title: str, warning: str) -> bool:
+        return QMessageBox.warning(
+            self, title, f"{disk.label}\nIdentity: {disk.identity}\n\n{warning}",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        ) == QMessageBox.StandardButton.Yes
+
     def start_vm(self, install: bool):
         if self.busy or self.process:
             return
@@ -502,18 +510,12 @@ class MainWindow(QMainWindow):
                 QMessageBox.StandardButton.No,
             ) != QMessageBox.StandardButton.Yes:
                 return
-        phrase = f"ERASE {disk.path}" if install else f"BOOT {disk.path}"
-        typed, accepted = QInputDialog.getText(
-            self, "Confirm physical USB access",
-            f"{disk.label}\nIdentity: {disk.identity}\n\n"
-            + ("ALL DATA ON THIS DISK MAY BE LOST.\n" if install else "The guest OS can write to this disk.\n")
+        if not self.confirm_disk(
+            disk, "Confirm physical USB access",
+            ("ALL DATA ON THIS DISK MAY BE LOST.\n" if install else "The guest OS can write to this disk.\n")
             + "Never disconnect the disk during use.\n\n"
-            + f"Type exactly: {phrase}",
-        )
-        if not accepted:
-            return
-        if typed != phrase:
-            self.fail("Confirmation did not match. No VM was started.")
+            + "Is this the correct USB disk?",
+        ):
             return
         self.vm_failed = False
         self.stopping = False
@@ -548,18 +550,13 @@ class MainWindow(QMainWindow):
         if not self.iso.text().strip():
             self.fail("Select a Pi-specific Linux .img or .img.xz first.")
             return
-        phrase = f"ERASE {disk.path}"
-        typed, accepted = QInputDialog.getText(
-            self, "Erase entire USB disk",
-            f"{disk.label}\nIdentity: {disk.identity}\nTarget: {self.target.currentText()}\n\n"
+        if not self.confirm_disk(
+            disk, "Erase entire USB disk",
+            f"Target: {self.target.currentText()}\n\n"
             "THIS WRITES A DISK IMAGE AND DESTROYS EXISTING DATA.\n"
             "The image must support your exact Pi model. Do not disconnect during writing or verification.\n\n"
-            f"Type exactly: {phrase}",
-        )
-        if not accepted:
-            return
-        if typed != phrase:
-            self.fail("Confirmation did not match. No image was written.")
+            "Erase this USB disk?",
+        ):
             return
         source = Path(self.iso.text())
 
@@ -575,18 +572,12 @@ class MainWindow(QMainWindow):
         if not self.iso.text().strip():
             self.fail("Select an installer ISO first.")
             return
-        phrase = f"ERASE {disk.path}"
-        typed, accepted = QInputDialog.getText(
-            self, "Confirm installer USB creation",
-            f"{disk.label}\nIdentity: {disk.identity}\n\n"
+        if not self.confirm_disk(
+            disk, "Confirm installer USB creation",
             "ALL DATA ON THIS USB DISK WILL BE ERASED. This creates installer media, "
             "not a portable installed operating system.\n\n"
-            f"Type exactly: {phrase}",
-        )
-        if not accepted:
-            return
-        if typed != phrase:
-            self.fail("Confirmation did not match. No image was written.")
+            "Erase this USB disk?",
+        ):
             return
         architecture = self.architecture.currentText()
         windows = self.os_choice.currentText() == "Windows"

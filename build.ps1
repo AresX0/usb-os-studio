@@ -11,7 +11,7 @@ foreach ($name in @('engine', 'licenses', 'sources', 'bundle.json')) {
         throw "Missing standalone bundle component: $name. Run prepare-bundle.py first."
     }
 }
-python -m PyInstaller --noconfirm --onefile --windowed --name USBOSStudio `
+python -m PyInstaller --noconfirm --onefile --windowed --uac-admin --name USBOSStudio `
     --workpath $WorkPath --specpath $WorkPath `
     --add-data "$bundle\engine;engine" --add-data "$bundle\licenses;licenses" `
     --add-data "$bundle\sources;sources" --add-data "$bundle\bundle.json;." `

@@ -120,13 +120,27 @@ class GuiTests(unittest.TestCase):
             self.window.start_vm(True)
             writer.assert_called_once_with(USB)
 
-    def test_installer_requires_exact_disk_confirmation(self):
-        self.window.iso.setText("installer.iso")
-        with patch("usb_os_studio.gui.QInputDialog.getText", return_value=("ERASE wrong", True)), \
-                patch.object(self.window, "run_worker") as run:
-            self.window.start_installer(USB)
-            run.assert_not_called()
-        self.assertIn("did not match", self.window.log.toPlainText())
+    def test_disk_confirmation_requires_explicit_yes(self):
+        self.configure()
+        operations = (
+            (lambda: self.window.start_vm(True), "ALL DATA ON THIS DISK MAY BE LOST"),
+            (lambda: self.window.start_vm(False), "guest OS can write"),
+            (lambda: self.window.start_installer(USB), "ALL DATA ON THIS USB DISK WILL BE ERASED"),
+            (lambda: self.window.start_image(USB), "DESTROYS EXISTING DATA"),
+        )
+        for operation, warning in operations:
+            for answer in (QMessageBox.StandardButton.No, QMessageBox.StandardButton.Yes):
+                with self.subTest(warning=warning, answer=answer), \
+                        patch("usb_os_studio.gui.is_elevated", return_value=True), \
+                        patch("usb_os_studio.gui.QMessageBox.warning", return_value=answer) as confirm, \
+                        patch.object(self.window, "run_worker") as run:
+                    operation()
+                    args = confirm.call_args.args
+                    self.assertIn(USB.label, args[2])
+                    self.assertIn(USB.identity, args[2])
+                    self.assertIn(warning, args[2])
+                    self.assertEqual(args[4], QMessageBox.StandardButton.No)
+                    self.assertEqual(run.call_count, int(answer == QMessageBox.StandardButton.Yes))
 
     def test_unsupported_surface_linux_is_blocked_before_confirmation(self):
         self.window.workflow.setCurrentIndex(self.window.workflow.findData("portable"))
@@ -134,7 +148,7 @@ class GuiTests(unittest.TestCase):
         self.window.os_choice.setCurrentText("Debian")
         self.window.ack.setChecked(True)
         with patch("usb_os_studio.gui.is_elevated", return_value=True), \
-                patch("usb_os_studio.gui.QInputDialog.getText") as confirmation:
+                patch.object(self.window, "confirm_disk") as confirmation:
             self.window.start_vm(True)
             confirmation.assert_not_called()
         self.assertIn("Snapdragon-specific", self.window.log.toPlainText())
@@ -152,23 +166,6 @@ class GuiTests(unittest.TestCase):
             run.assert_not_called()
         self.assertIn("acknowledge", self.window.log.toPlainText())
 
-    def test_wrong_confirmation_never_runs_preflight(self):
-        self.configure()
-        with patch("usb_os_studio.gui.is_elevated", return_value=True), \
-                patch("usb_os_studio.gui.QInputDialog.getText", return_value=("ERASE wrong-disk", True)), \
-                patch.object(self.window, "run_worker") as run:
-            self.window.start_vm(True)
-            run.assert_not_called()
-        self.assertIn("did not match", self.window.log.toPlainText())
-
-    def test_cancel_confirmation_never_runs_preflight(self):
-        self.configure()
-        with patch("usb_os_studio.gui.is_elevated", return_value=True), \
-                patch("usb_os_studio.gui.QInputDialog.getText", return_value=("", False)), \
-                patch.object(self.window, "run_worker") as run:
-            self.window.start_vm(True)
-            run.assert_not_called()
-
     def test_verification_uses_new_variables_and_no_iso(self):
         self.configure()
         with tempfile.TemporaryDirectory() as directory:
@@ -180,7 +177,7 @@ class GuiTests(unittest.TestCase):
                 prepared.append(function())
 
             with patch("usb_os_studio.gui.is_elevated", return_value=True), \
-                    patch("usb_os_studio.gui.QInputDialog.getText", return_value=(f"BOOT {USB.path}", True)), \
+                    patch("usb_os_studio.gui.QMessageBox.warning", return_value=QMessageBox.StandardButton.Yes), \
                     patch("usb_os_studio.gui.validate_engine", return_value=(Path("qemu"), Path("code.fd"), template)), \
                     patch("usb_os_studio.gui.discover_disks", return_value=[USB]), \
                     patch("usb_os_studio.gui.QStandardPaths.writableLocation", return_value=directory), \

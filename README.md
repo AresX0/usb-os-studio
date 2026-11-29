@@ -135,17 +135,18 @@ for board images.
 
 ## Using the Windows EXE
 
-1. Run the standalone EXE. The embedded engine/firmware is selected automatically.
-   For installation/writing, use **Run as administrator**. Discovery without
-   elevation is allowed; physical writes are blocked.
+1. Run the standalone EXE and approve the Windows administrator prompt. The
+   app will not start if elevation is declined. The embedded engine/firmware
+   is selected automatically. Source launches without elevation still allow
+   discovery, but physical writes are blocked.
 2. Connect an expendable USB SSD. In Windows Disk Management, identify it by
    model/capacity and take **only that USB disk offline**. Some removable flash
    drives cannot be taken offline; the app refuses them. Use a suitable external
    USB SSD or Linux instead.
 3. Select the desired creation workflow, OS, image architecture, target hardware
    and ISO or Pi disk image.
-4. Read the guide, acknowledge the exact model/architecture and type the
-   target-specific `ERASE` phrase.
+4. Read the guide, acknowledge the exact model/architecture and confirm the
+   selected disk in the warning.
 5. For portable OS mode, complete installation in the QEMU window. Only the confirmed
    USB is exposed as writable OS storage; no host internal disks are attached.
    Use GPT and an EFI System Partition. Install the bootloader to this disk.
@@ -242,7 +243,7 @@ storage drivers will not support portable boot.
 
 - Windows Storage cmdlets / Linux `lsblk` discover physical USB disks.
 - Internal and known system disks are hidden. Empty/ambiguous identities fail.
-- Administrator/root, acknowledgment and exact target-specific confirmation are required.
+- Administrator/root, acknowledgment and confirmation of the selected disk are required.
 - Identity, path, model, capacity, read-only status and usage are rechecked.
 - Windows disks must be offline. Linux descendants must all be unmounted,
   including encrypted/LVM devices and swap.
